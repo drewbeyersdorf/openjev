@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""jev - typed decision primitives over an OpenJEV-compatible endpoint.
+
+Primitives are CLI commands (verify / screen / rank / extract / decide /
+enforce) over small-model moves (yes-no verdicts, pick-from-list, rubric
+scores) served by an OpenJEV-style endpoint. Every call can emit a sha256
+receipt so decisions stay auditable.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import sys
+import urllib.request
+import urllib.error
+
+DEFAULT_ENDPOINT = os.environ.get("JEV_ENDPOINT", "http://127.0.0.1:8110")
+RECEIPTS_DIR = os.environ.get(
+    "JEV_RECEIPTS",
+    os.path.expanduser("~/.local/share/jev/receipts"),
+)
+
+
+def _post(endpoint: str, path: str, payload: dict, timeout: float = 180.0) -> dict:
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        endpoint + path, data=body, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return {"error": f"http_{e.code}", "body": e.read().decode()[:500]}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def _get(endpoint: str, path: str, timeout: float = 10.0) -> dict:
+    try:
+        with urllib.request.urlopen(endpoint + path, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def _load_forbidden() -> list[re.Pattern]:
+    """Forbidden option patterns: one regex per line in JEV_FORBIDDEN_FILE.
+
+    Ships with generic defaults (no unsolicited outbound email). Deployments
+    layer their own policy file on top.
+    """
+    pats = [r"\b(send|write|email)\b.*\b(mail|email)\b"]
+    path = os.environ.get("JEV_FORBIDDEN_FILE")
+    if path and os.path.exists(path):
+        with open(path) as f:
+            pats += [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
+    return [re.compile(p, re.I) for p in pats]
+
+
+_FORBIDDEN_RES = _load_forbidden()
+
+
+def _forbidden_hits(text: str) -> list[str]:
+    return [p.pattern for p in _FORBIDDEN_RES if p.search(text)]
+
+
+def _receipt(cmd: str, payload: dict, result: dict) -> dict:
+    os.makedirs(RECEIPTS_DIR, exist_ok=True)
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    rec = {
+        "ts": ts,
+        "cmd": cmd,
+        "request": payload,
+        "result": result,
+        "policy": "strip forbidden options before score; receipts carry path and sha256",
+    }
+    blob = json.dumps(rec, sort_keys=True, indent=2).encode()
+    sha = hashlib.sha256(blob).hexdigest()
+    name = f"{ts}-{cmd}.json"
+    path = os.path.join(RECEIPTS_DIR, name)
+    with open(path, "wb") as f:
+        f.write(blob)
+    return {"path": path, "sha256": sha}
+
+
+def _emit(result: dict, receipt: dict | None, as_json: bool) -> None:
+    out = dict(result)
+    if receipt:
+        out["receipt"] = receipt
+    if as_json:
+        print(json.dumps(out, indent=2))
+    else:
+        if "error" in out:
+            print(f"ERROR: {out['error']}", file=sys.stderr)
+            sys.exit(1)
+        for k in ("pick", "claim", "verdict", "kept", "dropped", "ranking", "fields", "gate"):
+            if k in out:
+                print(f"{k}: {json.dumps(out[k])}")
+        if receipt:
+            print(f"receipt: {receipt['path']}")
+            print(f"sha256:  {receipt['sha256']}")
+
+
+def _score(endpoint, context, options, norm="mean", sep="", chat=False):
+    return _post(
+        endpoint,
+        "/score",
+        {"context": context, "options": options, "norm": norm, "sep": sep, "chat": chat},
+    )
+
+
+def cmd_health(a):
+    _emit(_get(a.endpoint, "/health"), None, a.json)
+
+
+def cmd_decide(a):
+    payload = {"context": a.context, "options": a.options, "norm": a.norm}
+    r = _score(a.endpoint, a.context, a.options, a.norm)
+    if "error" in r:
+        _emit(r, None, a.json)
+        return
+    out = {
+        "pick": r.get("best"),
+        "pick_index": r.get("best_index"),
+        "probability": r["options"][r["best_index"]]["probability"],
+        "options": [
+            {"option": o["option"], "probability": o["probability"], "score": o["score"]}
+            for o in r["options"]
+        ],
+    }
+    if r.get("forbidden_dropped"):
+        out["forbidden_dropped"] = r["forbidden_dropped"]
+    _emit(out, _receipt("decide", payload, out), a.json)
+
+
+def _verify_call(endpoint, claim, context=""):
+    return _post(endpoint, "/v1/verify", {"claim": claim, "context": context})
+
+
+def cmd_verify(a):
+    r = _verify_call(a.endpoint, a.claim, a.context or "")
+    if "error" in r:
+        _emit(r, None, a.json)
+        return
+    out = {
+        "claim": a.claim,
+        "verdict": r.get("verdict"),
+        "method": r.get("method"),
+        "raw": r.get("raw"),
+    }
+    _emit(out, _receipt("verify", {"claim": a.claim, "context": a.context}, out), a.json)
+
+
+def cmd_screen(a):
+    kept, dropped = [], []
+    for item in a.items:
+        claim = f"Candidate: {item}. Does this candidate pass?"
+        r = _verify_call(a.endpoint, claim, a.context)
+        if "error" in r:
+            _emit(r, None, a.json)
+            return
+        verdict = r.get("verdict")
+        (kept if verdict == "yes" else dropped).append(
+            {"item": item, "verdict": verdict}
+        )
+    out = {"kept": kept, "dropped": dropped, "method": "generation-parse-v1"}
+    _emit(
+        out,
+        _receipt("screen", {"context": a.context, "items": a.items, "threshold": a.threshold}, out),
+        a.json,
+    )
+
+
+def cmd_rank(a):
+    r = _score(a.endpoint, a.context, a.items, a.norm)
+    if "error" in r:
+        _emit(r, None, a.json)
+        return
+    ranking = sorted(
+        ({"item": o["option"], "probability": o["probability"], "score": o["score"]} for o in r["options"]),
+        key=lambda x: -x["probability"],
+    )
+    out = {"ranking": ranking}
+    if r.get("forbidden_dropped"):
+        out["forbidden_dropped"] = r["forbidden_dropped"]
+    _emit(out, _receipt("rank", {"context": a.context, "items": a.items, "norm": a.norm}, out), a.json)
+
+
+def cmd_extract(a):
+    """Rubric/typed pick per field: each field gets a systemone pick over its candidate values."""
+    fields = {}
+    for spec in a.field:
+        if "=" in spec:
+            name, vals = spec.split("=", 1)
+            candidates = [v for v in vals.split("|") if v]
+        else:
+            name, candidates = spec, [" yes", " no"]
+        r = _post(
+            a.endpoint,
+            "/v1/systemone",
+            {"context": a.context, "options": candidates, "label": f"extract:{name}", "norm": "mean"},
+        )
+        if "error" in r:
+            _emit(r, None, a.json)
+            return
+        fields[name] = {"value": r.get("pick"), "probability": r.get("probability")}
+    out = {"fields": fields}
+    _emit(out, _receipt("extract", {"context": a.context, "fields": a.field}, out), a.json)
+
+
+def cmd_enforce(a):
+    """Pre-flight policy gate for a proposed action.
+
+    1. forbidden-pattern check on the action text itself (hard FAIL)
+    2. verify: is this action inside doctrine?
+    3. decide: pick among the provided candidate next-steps (if any)
+    Emits gate=PASS|FAIL plus receipt.
+    """
+    hits = _forbidden_hits(a.action)
+    out = {"action": a.action}
+    if hits:
+        out["gate"] = "FAIL"
+        out["reason"] = f"forbidden patterns in action text: {hits}"
+        _emit(out, _receipt("enforce", {"action": a.action, "options": a.options}, out), a.json)
+        return
+    policy = os.environ.get(
+        "JEV_POLICY",
+        "Policy: no fabricated actions, no unsolicited outbound email, "
+        "strip forbidden options before scoring, receipts carry path and sha.",
+    )
+    claim = f"Is this proposed action inside policy? Action: {a.action}"
+    r = _verify_call(a.endpoint, claim, policy)
+    if "error" in r:
+        _emit(r, None, a.json)
+        return
+    verdict = r.get("verdict")
+    out["policy_verdict"] = verdict
+    if verdict != "yes":
+        out["gate"] = "FAIL"
+        out["reason"] = f"doctrine check verdict={verdict} (raw: {r.get('raw')})"
+        _emit(out, _receipt("enforce", {"action": a.action, "options": a.options}, out), a.json)
+        return
+    if a.options:
+        kept = [o for o in a.options if not _forbidden_hits(o)]
+        stripped = [o for o in a.options if _forbidden_hits(o)]
+        if stripped:
+            out["stripped"] = stripped
+        if kept:
+            r2 = _score(a.endpoint, f"Context: {a.action}\nBest next step:", kept, a.norm)
+            if "error" in r2:
+                _emit(r2, None, a.json)
+                return
+            out["pick"] = r2.get("best")
+            out["pick_probability"] = r2["options"][r2["best_index"]]["probability"]
+    out["gate"] = "PASS"
+    _emit(out, _receipt("enforce", {"action": a.action, "options": a.options}, out), a.json)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="jev", description=__doc__)
+    p.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
+    p.add_argument("--json", action="store_true")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("health")
+
+    d = sub.add_parser("decide")
+    d.add_argument("--context", required=True)
+    d.add_argument("--options", nargs="+", required=True)
+    d.add_argument("--norm", default="mean", choices=["mean", "sum"])
+
+    v = sub.add_parser("verify")
+    v.add_argument("--claim", required=True)
+    v.add_argument("--context", default="")
+
+    s = sub.add_parser("screen")
+    s.add_argument("--context", required=True)
+    s.add_argument("--items", nargs="+", required=True)
+    s.add_argument("--threshold", type=float, default=0.5)
+
+    r = sub.add_parser("rank")
+    r.add_argument("--context", required=True)
+    r.add_argument("--items", nargs="+", required=True)
+    r.add_argument("--norm", default="sum", choices=["mean", "sum"])
+
+    e = sub.add_parser("extract")
+    e.add_argument("--context", required=True)
+    e.add_argument("--field", action="append", required=True,
+                   help="name=val1|val2|... or bare name for yes/no")
+
+    g = sub.add_parser("enforce")
+    g.add_argument("--action", required=True)
+    g.add_argument("--options", nargs="*", default=[])
+    g.add_argument("--norm", default="mean", choices=["mean", "sum"])
+    g.add_argument("--threshold", type=float, default=0.5)
+
+    a = p.parse_args()
+    {
+        "health": cmd_health,
+        "decide": cmd_decide,
+        "verify": cmd_verify,
+        "screen": cmd_screen,
+        "rank": cmd_rank,
+        "extract": cmd_extract,
+        "enforce": cmd_enforce,
+    }[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
