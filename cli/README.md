@@ -37,6 +37,30 @@ it into `~/.local/bin`.
   either failure.
 - `JEV_RECEIPTS` changes where receipt JSON lands.
 
+## Receipts and process status
+
+Receipt files are created exclusively with a unique suffix. Two calls to the
+same command in the same second preserve separate files and hashes.
+
+Both text and `--json` output use these process exit codes:
+
+| Code | Meaning |
+|---|---|
+| `0` | Command completed without a reported error or failed policy gate |
+| `1` | Reported endpoint or command error |
+| `2` | `enforce` returned `gate=FAIL` (also used by argparse for invalid usage) |
+
+Scripts must check the process exit code. An error is still emitted as JSON
+with `--json`; a failed policy gate retains its receipt. A successful CLI call
+does not establish that a model verdict is correct or calibrated.
+
+The focused CLI regressions use only the Python standard library and make no
+network or model calls:
+
+```bash
+python -m unittest discover -s tests -p test_cli_receipts.py -v
+```
+
 ## Notes
 
 - `verify` uses deterministic generation parsing (temperature 0, thinking

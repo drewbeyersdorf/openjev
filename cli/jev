@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import urllib.request
 import urllib.error
 
@@ -80,10 +81,18 @@ def _receipt(cmd: str, payload: dict, result: dict) -> dict:
     }
     blob = json.dumps(rec, sort_keys=True, indent=2).encode()
     sha = hashlib.sha256(blob).hexdigest()
-    name = f"{ts}-{cmd}.json"
-    path = os.path.join(RECEIPTS_DIR, name)
-    with open(path, "wb") as f:
-        f.write(blob)
+    fd, path = tempfile.mkstemp(
+        prefix=f"{ts}-{cmd}-", suffix=".json", dir=RECEIPTS_DIR
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(blob)
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
     return {"path": path, "sha256": sha}
 
 
@@ -103,6 +112,10 @@ def _emit(result: dict, receipt: dict | None, as_json: bool) -> None:
         if receipt:
             print(f"receipt: {receipt['path']}")
             print(f"sha256:  {receipt['sha256']}")
+    if "error" in out:
+        sys.exit(1)
+    if out.get("gate") == "FAIL":
+        sys.exit(2)
 
 
 def _score(endpoint, context, options, norm="mean", sep="", chat=False):
